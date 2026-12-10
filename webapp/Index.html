@@ -240,16 +240,16 @@
     <div class="row" style="justify-content:flex-end;margin-top:6px"><button id="wReload">클래스룸에서 다시 가져오기</button></div>
   </div>
   <div class="sec">
-    <h4>3. 예시답안 <span class="opt">선택 · <b>파일을 고르면 자동 등록</b> · 글과 그래프·코드 이미지를 채점 기준으로 사용 (이미지가 있으면 Google 문서 링크나 Word)</span></h4>
+    <h4>3. 예시답안 <span class="opt">선택 · <b>파일을 고르면 자동 등록</b> · 글과 이미지(그래프·도표·풀이·코드 등)를 채점 기준으로 사용 (이미지가 있으면 Google 문서 링크나 Word)</span></h4>
     <div class="st" id="eSt"></div>
     <input type="file" id="ef" accept=".pdf,.docx,.doc,.hwpx,.xlsx,.xls,.csv,.txt,.jpg,.jpeg,.png">
     <textarea id="et" rows="1" placeholder="또는 Google 문서 링크나 예시답안 내용을 붙여 넣고 칸 밖을 클릭"></textarea>
     <div class="row" style="justify-content:flex-end;margin-top:6px"><button id="eClear">지우기</button></div>
   </div>
   <div class="sec">
-    <h4>🖼 이미지 읽기 <span class="opt">이 수행평가에서 학생이 넣은 그래프·코드·실행결과 이미지를 평가할지 선택</span></h4>
+    <h4>🖼 이미지 읽기 <span class="opt">이 수행평가에서 학생이 넣은 그래프·사진·풀이·코드 등 이미지를 평가할지 선택</span></h4>
     <label class="imgopt"><input type="radio" name="imgMode" value="auto"> <b>자동</b> <span class="small muted">— 루브릭에 "평가 이미지"가 지정된 항목이 있으면 읽고, 없으면 글만 평가</span></label>
-    <label class="imgopt"><input type="radio" name="imgMode" value="on"> <b>항상 읽기</b> <span class="small muted">— 그래프·코드·실행결과 캡처를 평가에 사용</span></label>
+    <label class="imgopt"><input type="radio" name="imgMode" value="on"> <b>항상 읽기</b> <span class="small muted">— 그래프·사진·풀이·코드 캡처 등을 평가에 사용</span></label>
     <label class="imgopt"><input type="radio" name="imgMode" value="off"> <b>읽지 않기</b> <span class="small muted">— 글만 평가 (이미지가 없어도 감점·검토 표시 없음)</span></label>
     <div class="st" id="imgSt"></div>
   </div>
@@ -263,8 +263,8 @@
     <div class="st" id="minSt"></div>
   </div>
   <div class="sec">
-    <h4>과제 설명 <span class="opt">선택 · AI에게 맥락으로 전달 (예: 중2 정보 - 정렬 알고리즘 탐구)</span></h4>
-    <div class="row"><input type="text" id="ctx" style="flex:1"><button id="ctxSave">저장</button></div>
+    <h4>과목·과제 설명, 채점 지침 <span class="opt">선택 · AI에게 그대로 전달됩니다. 과목 특성과 선생님 방침을 적어 주세요.</span></h4>
+    <div class="row"><textarea id="ctx" rows="3" style="flex:1" placeholder="예) 중2 국어 - 설득하는 글쓰기. 주장·근거·반론 재반박 구조를 중점으로 보고, 맞춤법은 감점하지 않음.&#10;예) 고1 수학 - 이차함수 활용. 풀이 과정이 없으면 답이 맞아도 절반만 인정.&#10;예) 중3 영어 - 자기소개 쓰기. 문법 오류는 의미 전달에 지장이 있을 때만 감점."></textarea><button id="ctxSave">저장</button></div>
   </div>
   <div class="sec">
     <h4>루브릭과 세부항목(체크리스트) <span class="opt">세부항목 점수 합 = 항목 배점 · 점수 단위 <b id="unitTxt">-</b> · 세부항목은 1개당 점수 단위로 나뉩니다</span></h4>
@@ -1071,6 +1071,7 @@ $('applyMin').onchange = () => saveMin('apply');
 $('ctxSave').onclick = () => run('app_saveContext', S.courseId, S.workId, $('ctx').value).then(p => { S.project = p; toast('저장했습니다.'); }).catch(fail);
 
 /* 루브릭·세부항목 편집기 */
+const EV_PRESET = ['그래프', '도표·표', '사진·그림', '풀이 과정', '코드', '실행결과'];
 let ED = null;
 function markDirty(on) {
   if (ED) ED.dirty = on;
@@ -1093,7 +1094,9 @@ function drawEditor() {
   $('rubricEd').innerHTML = ED.rubric.map((q, qi) => {
     const cks = ED.checklist[q.no] || [];
     const sum = cks.reduce((a, c) => a + Number(c.points || 0), 0);
-    const ev = ['그래프', '코드', '실행결과'].map(t => `<label class="small"><input type="checkbox" data-ev="${qi}" value="${t}" ${(q.evidence || []).includes(t) ? 'checked' : ''}> ${t}</label>`).join(' ');
+    const evAll = EV_PRESET.concat((q.evidence || []).filter(t => !EV_PRESET.includes(t)));
+    const ev = evAll.map(t => `<label class="small"><input type="checkbox" data-ev="${qi}" value="${esc(t)}" ${(q.evidence || []).includes(t) ? 'checked' : ''}> ${esc(t)}</label>`).join(' ') +
+      ` <input type="text" data-evnew="${qi}" placeholder="＋ 종류 직접 입력" style="width:110px;font-size:12px" title="목록에 없는 이미지 종류를 쓰고 Enter">`;
     return `<div class="sec" style="margin:8px 0" id="item${qi}">
       <div class="row"><b>${esc(q.no)}.</b><input type="text" data-q="${qi}" data-f="name" value="${esc(q.name)}" style="flex:1">
         배점 <input type="number" data-q="${qi}" data-f="points" value="${esc(q.points)}" style="width:80px">
@@ -1122,6 +1125,13 @@ function drawEditor() {
       if (el.dataset.f === 'criteria') { q._crit = true; const h = $('hint' + el.dataset.q); if (h) h.style.display = ''; }
     };
     if (el.dataset.f === 'points') el.onchange = () => onPointsChanged(Number(el.dataset.q));
+  });
+  box.querySelectorAll('[data-evnew]').forEach(el => el.onkeydown = e => {
+    if (e.key !== 'Enter') return; e.preventDefault();
+    const t = el.value.trim().slice(0, 14); if (!t) return;
+    const q = ED.rubric[el.dataset.evnew]; q.evidence = q.evidence || [];
+    if (!q.evidence.includes(t) && q.evidence.length < 6) q.evidence.push(t);
+    markDirty(true); drawEditor();
   });
   box.querySelectorAll('[data-ev]').forEach(el => el.onchange = () => {
     const q = ED.rubric[el.dataset.ev]; q.evidence = q.evidence || [];
