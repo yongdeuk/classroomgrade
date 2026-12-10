@@ -3,13 +3,15 @@
  *
  *  화면: Index.html (대시보드 한 화면)
  *  데이터: 내 드라이브 "자동채점 앱 데이터" 폴더에 과제별 JSON 파일로 저장
- *  AI: BAZE 게이트웨이 (API 키는 프로젝트 설정 > 스크립트 속성 BAZE_API_KEY)
+ *  AI: Google Gemini API (API 키는 프로젝트 설정 > 스크립트 속성 GEMINI_API_KEY)
  *
  *  배포: Apps Script 편집기 > 배포 > 새 배포 > 유형 "웹 앱"
  *        다음 사용자로 실행: 나 / 액세스 권한: 나만
  */
 
-const API_URL = 'https://api.baze.co/v1/gateway/claude/v1/messages';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
+/** 'latest' 별칭은 구글이 새 모델로 바꿔 끼운다. 모델이 종료되어도 설정 변경 없이 동작하게 하려는 기본값 */
+const DEFAULT_MODEL = 'gemini-flash-latest';
 const DATA_FOLDER = '자동채점 앱 데이터';
 /** 이미지로 평가할 자료의 종류는 과목마다 달라 자유롭게 쓴다(예: 그래프, 코드, 사진, 도표, 풀이 과정). 화면의 기본 선택지는 Index.html에 있다. */
 function cleanEvidence_(arr) {
@@ -41,23 +43,25 @@ function doGet() {
 
 // ===================== 설정 =====================
 const DEFAULT_SETTINGS = {
-  'API 주소': API_URL,
-  '요청 형식': 'anthropic',
-  '인증 방식': 'bearer',
-  '모델': 'claude-sonnet-5-5',
-  '추론 강도(effort)': 'low',
+  '모델': DEFAULT_MODEL,
   '채점 대상': '제출완료만',
 };
 
 function settings_() {
   let saved = {};
   try { saved = JSON.parse(PropertiesService.getUserProperties().getProperty('APP_SETTINGS') || '{}'); } catch (e) { }
-  return Object.assign({}, DEFAULT_SETTINGS, saved);
+  const out = Object.assign({}, DEFAULT_SETTINGS, saved);
+  Object.keys(out).forEach(k => { if (!(k in DEFAULT_SETTINGS)) delete out[k]; });
+  if (!/^gemini/i.test(String(out['모델'] || ''))) out['모델'] = DEFAULT_MODEL;
+  return out;
 }
 
 /** 기존 코드와 같은 이름으로 설정을 읽는다 */
 function getSetting_(key) {
-  return String(settings_()[key] || '').trim();
+  const v = String(settings_()[key] || '').trim();
+  // 예전 설정(Claude 등 다른 모델 이름)이 남아 있으면 Gemini 기본값을 쓴다
+  if (key === '모델' && !/^gemini/i.test(v)) return DEFAULT_MODEL;
+  return v;
 }
 
 function app_saveSettings(obj) {
@@ -351,7 +355,7 @@ function app_gradeOne(courseId, workId, subId) {
   try {
     if (docs.length === 0) throw new Error('첨부된 Google 문서가 없습니다.');
     const answerText = docs.map(d => `### 문서: ${d.title}\n${d.text}`).join('\n\n');
-    const result = gradeWithClaude_(p1, answerText, docs.images);
+    const result = gradeWithAI_(p1, answerText, docs.images);
     Object.assign(rec, resultToRecord_(p1, result), {
       review: reviewText_(result, reviewRubric_(p1), docs.images, answerText).replace(/^⚠️ /, ''),
       gradedAt: new Date().toISOString(), error: '', outdated: false, confirmed: false, confirmedAt: '',
@@ -931,7 +935,7 @@ function callChecklist_(p, items, unit, extraNote) {
   const user = (ws ? `<빈활동지>\n${ws.slice(0, 14000)}\n</빈활동지>\n\n` : '') +
     (ex ? `<예시답안>\n${ex.slice(0, 6000)}\n</예시답안>\n\n` : '') +
     `<루브릭>\n${rubricText}\n</루브릭>`;
-  const out = callStructured_(system, user, CHECKLIST_SCHEMA, 'checklist', 'medium');
+  const out = callStructured_(system, user, CHECKLIST_SCHEMA, 'checklist');
   const map = {};
   (out.items || []).forEach(it => { map[String(it.question_no).trim()] = validChecks_(it.checks).map(c => ({ label: String(c.label || ''), desc: String(c.description || c.label || ''), points: Number(c.points) })); });
   return map;
@@ -1107,7 +1111,7 @@ const GRADE_SCHEMA = {
   additionalProperties: false,
 };
 
-function gradeWithClaude_(p, answerText, images) {
+function gradeWithAI_(p, answerText, images) {
   const useImg = useImages_(p);
   images = useImg ? (images || []) : [];
   const system = [
@@ -1180,7 +1184,7 @@ function app_test(courseId, workId, text, link) {
   if (link && !id) throw new Error('Google 문서 링크 형식이 아닙니다.');
   if (id) { const c = docToContent_(id, { withImages: useImages_(p) }); answer = c.text; images = c.images.filter(Boolean); }
   if (!answer.trim()) throw new Error('답안이나 문서 링크를 넣어 주세요.');
-  const result = gradeWithClaude_(p, answer, images);
+  const result = gradeWithAI_(p, answer, images);
   const rec = resultToRecord_(p, result);
   rec.review = reviewText_(result, reviewRubric_(p), images, answer).replace(/^⚠️ /, '');
   rec.gradedAt = 'test';
@@ -1347,59 +1351,47 @@ function docIdFromLink_(t) {
   return m ? m[1] : '';
 }
 
-/** AI에 요청해 스키마에 맞는 JSON을 받는다 (Anthropic / OpenAI 호환 형식 모두 지원) */
-function callStructured_(system, user, schema, name, effortOverride) {
+/** JSON 스키마에서 Gemini가 받지 않는 키를 제거한다 */
+function geminiSchema_(node) {
+  if (Array.isArray(node)) return node.map(geminiSchema_);
+  if (node && typeof node === 'object') {
+    const out = {};
+    Object.keys(node).forEach(k => { if (k !== 'additionalProperties' && k !== '$schema') out[k] = geminiSchema_(node[k]); });
+    return out;
+  }
+  return node;
+}
+
+/** AI(Gemini)에 요청해 스키마에 맞는 JSON을 받는다. user는 문자열 또는 [{type:'text',text}|{type:'image',mime,data}] */
+function callStructured_(system, user, schema, name) {
   if (!Array.isArray(user) && !String(user || '').trim()) throw new Error('AI에 보낼 내용이 비어 있습니다. 루브릭·답안이 제대로 들어갔는지 확인해 주세요.');
-  const model = getSetting_('모델') || 'claude-sonnet-5-5';
-  const format = (getSetting_('요청 형식') || 'anthropic').toLowerCase();
-  if (Array.isArray(user)) {
-    // 글 + 이미지 묶음을 API 형식에 맞게 변환
-    user = user.map(p => p.type === 'image'
-      ? (format === 'openai'
-        ? { type: 'image_url', image_url: { url: `data:${p.mime};base64,${p.data}` } }
-        : { type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } })
-      : { type: 'text', text: p.text });
-  }
-  let payload;
-  if (format === 'openai') {
-    payload = {
-      model: model,
-      max_tokens: 16000,
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      response_format: { type: 'json_schema', json_schema: { name: name, strict: true, schema: schema } },
-    };
-  } else {
-    payload = {
-      model: model,
-      max_tokens: 16000,
-      system: system,
-      messages: [{ role: 'user', content: user }],
-      output_config: {
-        effort: effortOverride || getSetting_('추론 강도(effort)') || 'low',
-        format: { type: 'json_schema', schema: schema },
-      },
-    };
-  }
+  const model = getSetting_('모델') || DEFAULT_MODEL;
+  const parts = (Array.isArray(user) ? user : [{ type: 'text', text: String(user) }]).map(p => p.type === 'image'
+    ? { inlineData: { mimeType: p.mime, data: p.data } }
+    : { text: p.text }).filter(p => p.inlineData || String(p.text || '').trim());
+  const payload = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: 'user', parts: parts }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseJsonSchema: geminiSchema_(schema),
+      maxOutputTokens: 32000,
+    },
+  };
 
-  const res = callClaude_(payload, format);
+  const res = callGemini_(model, payload);
 
-  let text;
-  if (res.choices) {
-    const ch = res.choices[0] || {};
-    if (ch.finish_reason === 'length') throw new Error('응답이 너무 길어 잘렸습니다.');
-    if (ch.message && ch.message.refusal) throw new Error('AI가 요청을 거절했습니다. 직접 확인해 주세요.');
-    text = ch.message && ch.message.content;
-  } else {
-    if (res.stop_reason === 'refusal') throw new Error('AI가 요청을 거절했습니다. 직접 확인해 주세요.');
-    if (res.stop_reason === 'max_tokens') throw new Error('응답이 너무 길어 잘렸습니다.');
-    const textBlock = (res.content || []).filter(b => b.type === 'text').pop();
-    text = textBlock && textBlock.text;
-  }
+  if (res.promptFeedback && res.promptFeedback.blockReason) throw new Error('AI가 요청을 거절했습니다(' + res.promptFeedback.blockReason + '). 직접 확인해 주세요.');
+  const cand = (res.candidates || [])[0];
+  if (!cand) throw new Error('AI 응답에 결과가 없습니다.');
+  if (cand.finishReason === 'MAX_TOKENS') throw new Error('응답이 너무 길어 잘렸습니다.');
+  if (cand.finishReason && /SAFETY|PROHIBITED|BLOCKLIST|SPII|RECITATION/.test(cand.finishReason)) throw new Error('AI가 요청을 거절했습니다(' + cand.finishReason + '). 직접 확인해 주세요.');
+  const text = ((cand.content && cand.content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
   if (!text) throw new Error('AI 응답에 결과가 없습니다.');
   return parseJsonLoose_(text);
 }
 
-/** 게이트웨이가 구조화 출력을 지원하지 않아 ```json 으로 감싸 보내는 경우까지 대비 */
+/** 모델이 ```json 으로 감싸 보내는 경우까지 대비 */
 function parseJsonLoose_(text) {
   try { return JSON.parse(text); } catch (e) { }
   const m = text.match(/\{[\s\S]*\}/);
@@ -1407,17 +1399,12 @@ function parseJsonLoose_(text) {
   throw new Error('AI 응답을 해석하지 못했습니다: ' + text.slice(0, 200));
 }
 
-function callClaude_(payload, format) {
-  const url = getSetting_('API 주소') || API_URL;
-  const key = apiKey_();
-  const headers = (getSetting_('인증 방식') || 'bearer').toLowerCase() === 'x-api-key'
-    ? { 'x-api-key': key }
-    : { 'Authorization': 'Bearer ' + key };
-  if (format !== 'openai') headers['anthropic-version'] = '2026-10-21';
+function callGemini_(model, payload) {
+  const url = GEMINI_BASE + encodeURIComponent(model) + ':generateContent';
   const options = {
     method: 'post',
     contentType: 'application/json',
-    headers: headers,
+    headers: { 'x-goog-api-key': apiKey_() },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
   };
@@ -1425,14 +1412,16 @@ function callClaude_(payload, format) {
     const resp = UrlFetchApp.fetch(url, options);
     const code = resp.getResponseCode();
     if (code === 200) return JSON.parse(resp.getContentText());
-    // 429(요청 과다), 5xx/529(서버 혼잡)는 잠시 후 재시도
+    // 429(요청 과다), 5xx(서버 혼잡)는 잠시 후 재시도
     if (code === 429 || code >= 500) { Utilities.sleep(Math.pow(2, attempt) * 2000); continue; }
     let msg = resp.getContentText();
     try { msg = JSON.parse(msg).error.message; } catch (e) { }
-    if (code === 401) msg = 'API 키가 올바르지 않습니다. 스크립트 속성의 키를 확인해 주세요.';
+    if (code === 400 && /API key/i.test(msg)) msg = 'API 키가 올바르지 않습니다. 스크립트 속성 GEMINI_API_KEY를 확인해 주세요.';
+    if (code === 403) msg = 'API 사용이 거절되었습니다(' + msg + '). 키가 올바른지, 학교 계정에서 Gemini API 사용이 허용되는지 확인해 주세요.';
+    if (code === 404) msg = '모델을 찾을 수 없습니다(' + model + '). ⚙ 설정의 모델 이름을 확인해 주세요.';
     throw new Error(`AI API 오류 ${code}: ${msg}`);
   }
-  throw new Error('AI API가 계속 혼잡합니다. 잠시 후 다시 실행하세요.');
+  throw new Error('AI API가 계속 혼잡하거나 사용 한도를 넘었습니다. 잠시 후 다시 실행하세요.');
 }
 
 function checkCourseWork_(courseId, courseWorkId) {
@@ -1518,16 +1507,9 @@ function uniqDesc_(arr) {
 }
 
 function apiKey_() {
-  // Apps Script 편집기 > ⚙️ 프로젝트 설정 > 스크립트 속성에 저장한 키
-  const props = PropertiesService.getScriptProperties().getProperties();
-  const names = ['BAZE_API_KEY', 'API_KEY', 'APIKEY', 'BAZE_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
-  let k = names.map(n => props[n]).find(Boolean);
-  if (!k) {
-    // 이름이 달라도 키처럼 보이는 속성이 하나뿐이면 그것을 사용
-    const cands = Object.keys(props).filter(n => /key|키|token/i.test(n) && props[n]);
-    if (cands.length === 1) k = props[cands[0]];
-  }
-  if (!k) throw new Error('API 키를 찾지 못했습니다. Apps Script > 프로젝트 설정 > 스크립트 속성에 이름 BAZE_API_KEY 로 키를 저장해 주세요.');
+  // Apps Script 편집기 > ⚙️ 프로젝트 설정 > 스크립트 속성에 저장한 Gemini API 키
+  const k = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!k || !String(k).trim()) throw new Error('API 키를 찾지 못했습니다. Apps Script > 프로젝트 설정 > 스크립트 속성에 이름 GEMINI_API_KEY 로 키를 저장해 주세요. (키는 aistudio.google.com/apikey 에서 발급)');
   return String(k).trim();
 }
 
